@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Frontend↔API Latenz-Demo</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; }
+  section { border: 1px solid #8884; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+  button { padding: .4rem .9rem; margin-right: .5rem; cursor: pointer; }
+  .metrics { font-variant-numeric: tabular-nums; margin: .6rem 0; }
+  .metrics b { display: inline-block; min-width: 8rem; }
+  #rows-out, #events-out { max-height: 12rem; overflow-y: auto; font-family: monospace;
+    font-size: .8rem; background: #8881; padding: .5rem; border-radius: 4px; }
+  small { opacity: .7; }
+</style>
+</head>
+<body>
+<h1>Frontend ↔ REST-API: Latenz-Demo</h1>
+<p>Vergleich derselben Datenmenge über zwei Übertragungswege. Alle Requests
+laufen über <em>eine</em> Keep-Alive-Verbindung.</p>
+
+<section>
+  <h2>Lange Daten: gepuffert vs. gestreamt</h2>
+  <label>Zeilen: <input id="rows" type="number" value="5000" min="1" max="100000"></label>
+  <p>
+    <button id="btn-buffered">Gepuffert laden (/api/data)</button>
+    <button id="btn-stream">Streamen (/api/data/stream)</button>
+  </p>
+  <div class="metrics">
+    <div><b>Erstes Byte:</b> <span id="ttfb">–</span></div>
+    <div><b>Erste Zeile gerendert:</b> <span id="first-row">–</span></div>
+    <div><b>Fertig:</b> <span id="total">–</span></div>
+  </div>
+  <div id="rows-out"></div>
+  <small>Beim Streamen erscheint die erste Zeile nach Millisekunden — gepuffert
+  erst, wenn der komplette Body übertragen ist.</small>
+</section>
+
+<section>
+  <h2>Server-Push (SSE)</h2>
+  <p><button id="btn-sse">Events abonnieren (/api/events)</button></p>
+  <div id="events-out"></div>
+</section>
+
+<section>
+  <h2>Roundtrip-Latenz (Request/Response)</h2>
+  <p><button id="btn-ping">10× /api/echo</button>
+     <span class="metrics" id="ping-out">–</span></p>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (ms) => ms.toFixed(1) + " ms";
+
+function resetMetrics() {
+  $("ttfb").textContent = $("first-row").textContent = $("total").textContent = "–";
+  $("rows-out").textContent = "";
+}
+
+$("btn-buffered").onclick = async () => {
+  resetMetrics();
+  const t0 = performance.now();
+  const res = await fetch(`/api/data?rows=${$("rows").value}`);
+  const data = await res.json();
+  const t1 = performance.now();
+  // Gepuffert: erstes Byte ≈ fertig, rendern erst nach vollständigem Parse.
+  $("ttfb").textContent = "≈ " + fmt(t1 - t0);
+  renderRows(data.rows.slice(0, 200));
+  $("first-row").textContent = fmt(performance.now() - t0);
+  $("total").textContent = fmt(performance.now() - t0);
+};
+
+$("btn-stream").onclick = async () => {
+  resetMetrics();
+  const t0 = performance.now();
+  const res = await fetch(`/api/data/stream?rows=${$("rows").value}`);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "", shown = 0, first = true;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (first && value) { $("ttfb").textContent = fmt(performance.now() - t0); first = false; }
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split("\n");
+    buf = lines.pop(); // letzte (unvollständige) Zeile zurückbehalten
+    for (const line of lines) {
+      if (!line) continue;
+      if (shown === 0) $("first-row").textContent = fmt(performance.now() - t0);
+      if (shown < 200) appendRow(JSON.parse(line));
+      shown++;
+    }
+  }
+  $("total").textContent = fmt(performance.now() - t0) + ` (${shown} Zeilen)`;
+};
+
+function renderRows(rows) { rows.forEach(appendRow); }
+function appendRow(row) {
+  const div = document.createElement("div");
+  div.textContent = `#${row.id}  ${row.label}  value=${row.value}`;
+  $("rows-out").appendChild(div);
+}
+
+let es = null;
+$("btn-sse").onclick = () => {
+  if (es) { es.close(); }
+  $("events-out").textContent = "";
+  es = new EventSource("/api/events?count=10");
+  es.onmessage = (ev) => {
+    const div = document.createElement("div");
+    div.textContent = `Event ${ev.lastEventId}: ${ev.data}`;
+    $("events-out").appendChild(div);
+  };
+  es.onerror = () => { es.close(); es = null; };
+};
+
+$("btn-ping").onclick = async () => {
+  const times = [];
+  for (let i = 0; i < 10; i++) {
+    const t0 = performance.now();
+    await fetch("/api/echo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ i }),
+    }).then(r => r.json());
+    times.push(performance.now() - t0);
+  }
+  times.sort((a, b) => a - b);
+  $("ping-out").textContent =
+    `min ${fmt(times[0])} · median ${fmt(times[5])} · max ${fmt(times[9])}`;
+};
+</script>
+</body>
+</html>
